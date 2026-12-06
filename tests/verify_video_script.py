@@ -59,12 +59,12 @@ def main():
         con.run('insmod pushbutton_irq_handler.ko')
         res('3.5', fpga.wait_for(lambda: leds(fpga) == 0x200, 3), 'insmod: LEDR = 0x%03X' % leds(fpga))
         seq = []
-        for mask in (0x1, 0x8, 0x3):
+        for mask in (0x1, 0x8, 0x2):
             before = leds(fpga)
             fpga.press(mask)
             fpga.wait_for(lambda: leds(fpga) != before, 2)
             seq.append(leds(fpga))
-        res('3.6', seq == [0x201, 0x202, 0x203], 'KEY0, KEY3, KEY0+KEY1: %s' % ['0x%03X' % v for v in seq])
+        res('3.6', seq == [0x201, 0x202, 0x203], 'KEY0, KEY3, KEY1 по черзі: %s' % ['0x%03X' % v for v in seq])
         _, out = con.run('cat /proc/interrupts | grep pushbutton')
         res('3.7', out.split()[:3] == ['73:', '3', '0'], '/proc/interrupts: %s' % ' '.join(out.split()))
         con.run('rmmod pushbutton_irq_handler')
@@ -86,14 +86,18 @@ def main():
                 'крок %d мс: %s кроків, позиції %s…, після Ctrl+C LEDR = 0' % (delay, m.group(1), pos[:12]))
 
         code, out = con.run('cd ../key_counter && make', 600)
-        res('5.1', code == 0 and 'key_counter.ko' in out, 'make key_counter')
+        res('5.1', code == 0 and 'key_counter.ko' in out and out.count('warning') == 1,
+            'make key_counter: .ko зібрано, попереджень %d (лише про інший gcc)' % out.count('warning'))
         con.run('insmod key_counter.ko')
         res('5.2', fpga.wait_for(lambda: fpga.hex_text() == '     0', 3), 'HEX «%s»' % fpga.hex_text())
         for i, mask in enumerate([1, 2, 4, 8] * 3, 1):
             fpga.press(mask)
             fpga.wait_for(lambda: fpga.hex_text().strip() == str(i), 2)
         res('5.3', fpga.hex_text().strip() == '12', '12 натискань: HEX «%s»' % fpga.hex_text().strip())
-        fpga.press(0x3)
+        # клавіші 0 і 1 «разом» — так їх надсилає панель: двома повідомленнями поспіль
+        for msg, pause in ((b'KEY 1\n', 0.03), (b'KEY 3\n', 0.15), (b'KEY 2\n', 0.03), (b'KEY 0\n', 0.2)):
+            fpga.sock.sendall(msg)
+            time.sleep(pause)
         fpga.wait_for(lambda: fpga.hex_text().strip() == '14', 2)
         res('5.4', fpga.hex_text().strip() == '14', 'KEY0 і KEY1 разом: HEX «%s»' % fpga.hex_text().strip())
         _, out = con.run('cat /sys/module/key_counter/parameters/count')
