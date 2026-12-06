@@ -1,0 +1,22 @@
+__pycache__/
+*.pyc
+tests/output/
+# зібране на «платі» або випадково на комп'ютері
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+.*.cmd
+modules.order
+Module.symvers
+programs/tutorial_files/helloworld/helloworld
+programs/tutorial_files/increment_leds/increment_leds
+programs/tutorial_files/running_leds/running_leds
+# великі файли емулятора живуть у томі Docker і в ~/de1soc-emu у WSL
+*.img
+*.tar
+*.tar.gz
+zImage
+*.dtb

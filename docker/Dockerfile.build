@@ -1,0 +1,13 @@
+# Середовище збирання емулятора DE1-SoC: QEMU, ядро Linux для ARM, образ SD-картки.
+# Ubuntu 22.04 — та сама версія, що й у WSL, тож зібраний QEMU там запускається.
+FROM ubuntu:22.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential git ca-certificates curl xz-utils bzip2 file rsync cpio kmod \
+        python3 python3-venv python3-pip python3-tomli ninja-build pkg-config \
+        libglib2.0-dev libpixman-1-dev libslirp-dev libfdt-dev zlib1g-dev \
+        flex bison bc libssl-dev libelf-dev dwarves \
+        gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf libc6-dev-armhf-cross \
+        e2fsprogs dosfstools fdisk device-tree-compiler patchelf debhelper fakeroot \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
