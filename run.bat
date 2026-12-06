@@ -10,7 +10,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-start "DE1-SoC: QEMU (закрийте вікно, щоб вимкнути плату)" wsl -d Ubuntu-22.04 -- bash -c "~/de1soc-emu/start_emu.sh"
+start "DE1-SoC: QEMU (не закривати; вимкнути плату: poweroff у PuTTY)" wsl -d Ubuntu-22.04 -- bash -c "~/de1soc-emu/start_emu.sh"
 start "" pythonw panel\panel.py
 
 echo Плату ввімкнено. Linux завантажується близько хвилини.
@@ -19,5 +19,6 @@ echo   Консоль UART (замість COM-порту):  PuTTY, Telnet, 127.
 echo   Передача файлів:                   FileZilla, sftp://127.0.0.1, порт 2222, root / password
 echo   Графічний робочий стіл:            VNC Viewer, 127.0.0.1:5901, пароль password
 echo   Мережа всередині: плата 192.168.0.123, комп'ютер 192.168.0.1
+echo   Вимкнути плату: команда poweroff у PuTTY (вікно QEMU закриється саме)
 echo.
 pause
