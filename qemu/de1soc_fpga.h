@@ -8,6 +8,7 @@
 
 #include "hw/sysbus.h"
 #include "chardev/char-fe.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 
 #define TYPE_DE1SOC_FPGA "de1soc-fpga"
@@ -15,14 +16,27 @@ OBJECT_DECLARE_SIMPLE_TYPE(DE1SoCFpgaState, DE1SOC_FPGA)
 
 #define DE1SOC_LW_BRIDGE_BASE 0xFF200000
 #define DE1SOC_FPGA_SPAN      0x5000      /* LW_BRIDGE_SPAN у прикладах Intel */
+#define DE1SOC_TIMER_IRQ      72          /* Interval Timer: ID у GIC, тобто SPI 40 */
 #define DE1SOC_KEYS_IRQ       73          /* ID у GIC, тобто SPI 41 */
 
 struct DE1SoCFpgaState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
-    qemu_irq irq;
+    qemu_irq irq;           /* вихід 0 — кнопки KEY, ID 73 */
+    qemu_irq timer_irq;     /* вихід 1 — Interval Timer, ID 72 */
     CharBackend chr;
+
+    /* Interval Timer (FPGA Timer0) за зміщенням 0x2000, лічба 100 МГц */
+    QEMUTimer *tmr;
+    uint32_t tmr_period;    /* periodh:periodl — початкове значення лічильника */
+    uint32_t tmr_counter;   /* значення лічильника в момент tmr_start_ns (або зупиненого) */
+    uint32_t tmr_control;   /* біти ITO (0) і CONT (1) */
+    uint32_t tmr_snap;      /* snaph:snapl */
+    int64_t tmr_start_ns;   /* віртуальний час, коли лічильник мав значення tmr_counter */
+    bool tmr_running;
+    bool tmr_to;
+    bool tmr_irq_level;
 
     uint32_t ledr;
     uint32_t hex3_0;

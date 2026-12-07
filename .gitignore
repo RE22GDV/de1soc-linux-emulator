@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 tests/output/
+tests/output_lab8/
 # зібране на «платі» або випадково на комп'ютері
 *.o
 *.ko

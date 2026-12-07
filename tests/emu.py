@@ -4,6 +4,7 @@
 Emulator — запуск QEMU у WSL (з -snapshot: зміни образу SD-картки не зберігаються);
 Console   — консоль UART через telnet (127.0.0.1:5555), як PuTTY;
 Fpga      — порт панелі (127.0.0.1:5556): стан LEDR/HEX і «натискання» KEY;
+Vga       — порт монітора VGA (127.0.0.1:5557): кадри буфера пікселів і символів;
 upload    — передача файлів через SFTP (127.0.0.1:2222), як FileZilla.
 """
 import codecs
@@ -11,12 +12,15 @@ import os
 import re
 import socket
 import stat
+import struct
 import subprocess
 import threading
 import time
+from array import array
 
 HOST = '127.0.0.1'
 UART_PORT, FPGA_PORT, SSH_PORT, VNC_PORT = 5555, 5556, 2222, 5901
+VGA_PORT = 5557
 WSL_DISTRO = 'Ubuntu-22.04'
 PROMPT = re.compile(r'root@de1soclinux:[^\n#]*# $')
 SEG7 = {0x3F: '0', 0x06: '1', 0x5B: '2', 0x4F: '3', 0x66: '4',
@@ -260,6 +264,108 @@ class Fpga:
         self.sock.close()
 
 
+def _is_elf(path):
+    with open(path, 'rb') as f:
+        return f.read(4) == b'\x7fELF'
+
+
+class Vga:
+    """Порт монітора VGA (127.0.0.1:5557): кадри буфера пікселів і символьного буфера."""
+
+    W, H, TEXT_W, TEXT_H = 320, 240, 80, 60
+
+    def __init__(self):
+        self.sock = socket.create_connection((HOST, VGA_PORT), timeout=5)
+        self.sock.settimeout(None)
+        self.lock = threading.Lock()
+        self.pixels = bytearray(self.W * self.H * 2)
+        self.text = [b' ' * self.TEXT_W for _ in range(self.TEXT_H)]
+        self.frames = 0
+        self.done = (bytes(self.pixels), list(self.text), 0)
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _exact(self, n):
+        data = bytearray()
+        while len(data) < n:
+            chunk = self.sock.recv(n - len(data))
+            if not chunk:
+                raise ConnectionError
+            data += chunk
+        return bytes(data)
+
+    def _reader(self):
+        try:
+            while True:
+                kind = self._exact(1)
+                if kind == b'R':
+                    y, n = struct.unpack('<HH', self._exact(4))
+                    data = self._exact(n * self.W * 2)
+                    with self.lock:
+                        self.pixels[y * self.W * 2:(y + n) * self.W * 2] = data
+                elif kind == b'T':
+                    y = self._exact(1)[0]
+                    row = self._exact(self.TEXT_W)
+                    with self.lock:
+                        self.text[y] = row
+                elif kind == b'E':
+                    with self.lock:
+                        self.frames += 1
+                        self.done = (bytes(self.pixels), list(self.text), self.frames)
+                else:
+                    return
+        except (OSError, ConnectionError):
+            return
+
+    def snapshot(self):
+        """Останній повний кадр: (пікселі RGB565 little-endian, рядки символів, номер кадру)"""
+        with self.lock:
+            pixels, text, n = self.done
+        return pixels, [r.decode('ascii', 'replace') for r in text], n
+
+    def wait_frames(self, n=1, timeout=5.0):
+        with self.lock:
+            target = self.frames + n
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            with self.lock:
+                if self.frames >= target:
+                    return True
+            time.sleep(0.02)
+        return False
+
+    @staticmethod
+    def count(pixels, color):
+        px = array('H')
+        px.frombytes(pixels)
+        return px.count(color)
+
+    @classmethod
+    def to_image(cls, pixels, text, scale=2):
+        """Кадр як на моніторі: 640 x 480, символи 8 x 8 поверх зображення (потрібен Pillow)."""
+        from PIL import Image, ImageDraw, ImageFont
+        px = array('H')
+        px.frombytes(pixels)
+        rgb = bytearray()
+        for v in px:
+            r, g, b = (v >> 11) & 31, (v >> 5) & 63, v & 31
+            rgb += bytes(((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)))
+        img = Image.frombytes('RGB', (cls.W, cls.H), bytes(rgb)).resize(
+            (cls.W * scale, cls.H * scale), Image.NEAREST)
+        draw = ImageDraw.Draw(img)
+        try:
+            font = ImageFont.truetype('consolab.ttf', 10)
+        except OSError:
+            font = ImageFont.load_default()
+        for y, row in enumerate(text):
+            for x, ch in enumerate(row):
+                if ch not in ' \x00':
+                    draw.text((x * 8 + 4, y * 8 + 4), ch, fill='white', font=font, anchor='mm')
+        return img
+
+    def close(self):
+        self.sock.close()
+
+
 def upload(local_dir, remote_dir, password='password'):
     """Копіює теку на «плату» через SFTP (як FileZilla). Повертає кількість файлів."""
     import paramiko
@@ -275,8 +381,8 @@ def upload(local_dir, remote_dir, password='password'):
         except IOError:
             sftp.mkdir(rdir)
         for f in files:
-            if f.endswith(('.ko', '.o')) or f in ('helloworld', 'increment_leds', 'running_leds'):
-                continue
+            if f.endswith(('.ko', '.o', '.cmd', '.symvers', '.order', '.mod', '.mod.c')) or _is_elf(os.path.join(root, f)):
+                continue                    # зібране на «платі» не передаємо назад
             sftp.put(os.path.join(root, f), rdir + '/' + f)
             count += 1
     sftp.close()

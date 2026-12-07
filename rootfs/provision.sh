@@ -29,6 +29,16 @@ for p in helloworld increment_leds running_leds; do
 done
 file /tmp/tf/*/*.ko /tmp/tf/helloworld/helloworld | sed 's/, BuildID.*//'
 rm -rf /tmp/tf
+# ЛР8: приклад chardev з методички, драйвери самостійних завдань і програми
+rm -rf /tmp/l8 && cp -r /src/programs/lab8_files /tmp/l8
+for m in chardev timer_clock hex_digits; do
+    make -C "/lib/modules/$REL/build" M="/tmp/l8/$m" modules 2>&1 | tail -3
+    test -s "/tmp/l8/$m/$m.ko"
+done
+for p in chardev_test scroll_message snake; do
+    gcc -Wall -O2 -o "/tmp/l8/$p/$p" "/tmp/l8/$p/$p.c"
+done
+rm -rf /tmp/l8
 
 # Ім'я, користувач і пароль — як в образі DE1-SoC з методички
 echo de1soclinux > /etc/hostname
@@ -84,7 +94,8 @@ systemctl mask apt-daily.timer apt-daily-upgrade.timer e2scrub_all.timer e2scrub
 
 cat > /etc/motd <<'EOF'
 
-  DE1-SoC (емулятор QEMU): Cortex-A9, міст ПЛІС за 0xFF200000 — LEDR, HEX, SW, KEY (IRQ 73).
+  DE1-SoC (емулятор QEMU): Cortex-A9, міст ПЛІС за 0xFF200000 — LEDR, HEX, SW, KEY (IRQ 73),
+  Interval Timer за 0xFF202000 (IRQ 72), VGA: пікселі 0xC8000000, символи 0xC9000000.
   Панель плати: вікно «DE1-SoC» на комп'ютері.
 
 EOF

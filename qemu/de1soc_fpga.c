@@ -11,8 +11,19 @@
  *   0x58  KEY Interruptmask — дозвіл переривання для кожної кнопки
  *   0x5C  KEY Edgecapture   — біт стає 1, коли кнопку натиснули (перехід 0->1);
  *                             будь-який запис скидає всі біти й знімає переривання
+ *   0x2000 Interval Timer (FPGA Timer0), 16-бітні регістри, лічба 100 МГц:
+ *     +0x00 Status   біт 0 TO (кінець лічби, будь-який запис скидає), біт 1 RUN
+ *     +0x04 Control  біт 0 ITO (дозвіл переривання), 1 CONT (безперервно),
+ *                    2 START (запис 1 запускає), 3 STOP (запис 1 зупиняє)
+ *     +0x08/+0x0C    початкове значення лічильника, молодші й старші 16 біт;
+ *                    запис зупиняє лічильник і завантажує в нього нове значення
+ *     +0x10/+0x14    знімок лічильника: запис у будь-який фіксує поточне значення
+ *     Лічильник іде від початкового значення N до 0, ще за такт — TO = 1 і
+ *     знову N, тож період становить N + 1 тактів (як в ядрі Interval Timer).
+ *     Без CONT після кінця лічби лічильник зупиняється зі значенням N.
  * Інші адреси в межах мосту читаються як 0, запис у них ігнорується.
- * Лінія переривання = OR(Edgecapture & Interruptmask) — у DE1-SoC це ID 73.
+ * Лінії переривань: кнопки — OR(Edgecapture & Interruptmask), у DE1-SoC це ID 73;
+ * таймер — TO & ITO, ID 72.
  *
  * Зв'язок із панеллю (вікном плати на комп'ютері) — текстові рядки через
  * chardev "fpga":
@@ -41,11 +52,29 @@
 #define REG_KEY_MASK  0x58
 #define REG_KEY_EDGE  0x5C
 
+#define REG_TMR_STATUS  0x2000
+#define REG_TMR_CONTROL 0x2004
+#define REG_TMR_PERIODL 0x2008
+#define REG_TMR_PERIODH 0x200C
+#define REG_TMR_SNAPL   0x2010
+#define REG_TMR_SNAPH   0x2014
+
 #define LEDR_BITS     0x3FFu
 #define SW_BITS       0x3FFu
 #define KEY_BITS      0xFu
 #define HEX3_0_BITS   0x7F7F7F7Fu
 #define HEX5_4_BITS   0x00007F7Fu
+
+#define TMR_TO        0x1u      /* Status */
+#define TMR_RUN       0x2u
+#define TMR_ITO       0x1u      /* Control */
+#define TMR_CONT      0x2u
+#define TMR_START     0x4u
+#define TMR_STOP      0x8u
+#define TMR_TICK_NS   10        /* 100 МГц */
+/* Частіше за раз на 10 мкс QEMU таймер не будить: кінці лічби, що припали
+ * між пробудженнями, обробляються разом (TO однаково лишається 1 до скидання). */
+#define TMR_MIN_WAKE_NS 10000
 
 static void fpga_send(DE1SoCFpgaState *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
 
@@ -91,10 +120,140 @@ static void fpga_send_state(DE1SoCFpgaState *s)
     fpga_send(s, "IRQ %d\n", s->irq_level);
 }
 
+/* ---------------- Interval Timer ---------------- */
+
+static void tmr_update_irq(DE1SoCFpgaState *s)
+{
+    s->tmr_irq_level = s->tmr_to && (s->tmr_control & TMR_ITO);
+    qemu_set_irq(s->timer_irq, s->tmr_irq_level);
+}
+
+/* Час від значення лічильника v до кінця лічби (TO): v + 1 тактів */
+static int64_t tmr_span_ns(uint32_t v)
+{
+    return ((int64_t)v + 1) * TMR_TICK_NS;
+}
+
+/* Доводить стан таймера до моменту now: обробляє кінці лічби, що вже настали */
+static void tmr_sync(DE1SoCFpgaState *s, int64_t now)
+{
+    int64_t deadline, period;
+
+    if (!s->tmr_running) {
+        return;
+    }
+    deadline = s->tmr_start_ns + tmr_span_ns(s->tmr_counter);
+    if (now < deadline) {
+        return;
+    }
+    s->tmr_to = true;
+    s->tmr_counter = s->tmr_period;
+    if (s->tmr_control & TMR_CONT) {
+        /* цілі періоди, що минули після першого кінця лічби, пропускаються разом */
+        period = tmr_span_ns(s->tmr_period);
+        s->tmr_start_ns = deadline + (now - deadline) / period * period;
+    } else {
+        s->tmr_running = false;
+    }
+    tmr_update_irq(s);
+}
+
+static void tmr_schedule(DE1SoCFpgaState *s, int64_t now)
+{
+    int64_t deadline;
+
+    if (!s->tmr_running) {
+        timer_del(s->tmr);
+        return;
+    }
+    deadline = s->tmr_start_ns + tmr_span_ns(s->tmr_counter);
+    timer_mod(s->tmr, MAX(deadline, now + TMR_MIN_WAKE_NS));
+}
+
+/* Поточне значення лічильника (після tmr_sync лічба ще не дійшла до кінця) */
+static uint32_t tmr_value(DE1SoCFpgaState *s, int64_t now)
+{
+    tmr_sync(s, now);
+    if (!s->tmr_running) {
+        return s->tmr_counter;
+    }
+    return s->tmr_counter - (uint32_t)((now - s->tmr_start_ns) / TMR_TICK_NS);
+}
+
+static void tmr_expire(void *opaque)
+{
+    DE1SoCFpgaState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    tmr_sync(s, now);
+    tmr_schedule(s, now);
+}
+
+static uint64_t tmr_read(DE1SoCFpgaState *s, hwaddr reg)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t v;
+
+    tmr_sync(s, now);
+    switch (reg) {
+    case REG_TMR_STATUS:
+        v = (s->tmr_to ? TMR_TO : 0) | (s->tmr_running ? TMR_RUN : 0);
+        break;
+    case REG_TMR_CONTROL: v = s->tmr_control; break;
+    case REG_TMR_PERIODL: v = s->tmr_period & 0xFFFF; break;
+    case REG_TMR_PERIODH: v = s->tmr_period >> 16; break;
+    case REG_TMR_SNAPL:   v = s->tmr_snap & 0xFFFF; break;
+    default:              v = s->tmr_snap >> 16; break;     /* REG_TMR_SNAPH */
+    }
+    tmr_schedule(s, now);
+    return v;
+}
+
+static void tmr_write(DE1SoCFpgaState *s, hwaddr reg, uint32_t v)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    tmr_sync(s, now);
+    switch (reg) {
+    case REG_TMR_STATUS:
+        s->tmr_to = false;          /* будь-який запис скидає TO */
+        break;
+    case REG_TMR_CONTROL:
+        s->tmr_control = v & (TMR_ITO | TMR_CONT);
+        if ((v & TMR_STOP) && s->tmr_running) {
+            s->tmr_counter = tmr_value(s, now);
+            s->tmr_running = false;
+        }
+        if ((v & TMR_START) && !s->tmr_running) {
+            s->tmr_start_ns = now;  /* лічба триває від поточного значення */
+            s->tmr_running = true;
+        }
+        break;
+    case REG_TMR_PERIODL:
+    case REG_TMR_PERIODH:
+        if (reg == REG_TMR_PERIODL) {
+            s->tmr_period = (s->tmr_period & 0xFFFF0000u) | (v & 0xFFFF);
+        } else {
+            s->tmr_period = (s->tmr_period & 0xFFFFu) | ((v & 0xFFFF) << 16);
+        }
+        s->tmr_running = false;     /* запис зупиняє лічильник і завантажує N */
+        s->tmr_counter = s->tmr_period;
+        break;
+    default:                        /* REG_TMR_SNAPL, REG_TMR_SNAPH */
+        s->tmr_snap = tmr_value(s, now);
+        break;
+    }
+    tmr_update_irq(s);
+    tmr_schedule(s, now);
+}
+
 static uint64_t fpga_read(void *opaque, hwaddr offset, unsigned size)
 {
     DE1SoCFpgaState *s = opaque;
 
+    if ((offset & ~3) >= REG_TMR_STATUS && (offset & ~3) <= REG_TMR_SNAPH) {
+        return tmr_read(s, offset & ~3);
+    }
     switch (offset & ~3) {
     case REG_LEDR:      return s->ledr;
     case REG_HEX3_0:    return s->hex3_0;
@@ -115,6 +274,10 @@ static void fpga_write(void *opaque, hwaddr offset, uint64_t value, unsigned siz
     DE1SoCFpgaState *s = opaque;
     uint32_t v = value;
 
+    if ((offset & ~3) >= REG_TMR_STATUS && (offset & ~3) <= REG_TMR_SNAPH) {
+        tmr_write(s, offset & ~3, v);
+        return;
+    }
     switch (offset & ~3) {
     case REG_LEDR:
         v &= LEDR_BITS;
@@ -267,6 +430,18 @@ static void fpga_reset(DeviceState *dev)
     s->key_edge = 0;
     s->irq_level = false;
     qemu_set_irq(s->irq, 0);
+
+    /* таймер: зупинений, усі регістри 0 — період задає програма */
+    timer_del(s->tmr);
+    s->tmr_period = 0;
+    s->tmr_counter = 0;
+    s->tmr_control = 0;
+    s->tmr_snap = 0;
+    s->tmr_start_ns = 0;
+    s->tmr_running = false;
+    s->tmr_to = false;
+    tmr_update_irq(s);
+
     fpga_send_state(s);
 }
 
@@ -279,14 +454,16 @@ static void fpga_realize(DeviceState *dev, Error **errp)
                           TYPE_DE1SOC_FPGA, DE1SOC_FPGA_SPAN);
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->irq);
+    sysbus_init_irq(sbd, &s->timer_irq);
+    s->tmr = timer_new_ns(QEMU_CLOCK_VIRTUAL, tmr_expire, s);
     qemu_chr_fe_set_handlers(&s->chr, fpga_can_receive, fpga_receive,
                              fpga_event, NULL, s, NULL, true);
 }
 
 static const VMStateDescription vmstate_fpga = {
     .name = TYPE_DE1SOC_FPGA,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(ledr, DE1SoCFpgaState),
         VMSTATE_UINT32(hex3_0, DE1SoCFpgaState),
@@ -296,6 +473,15 @@ static const VMStateDescription vmstate_fpga = {
         VMSTATE_UINT32(key_mask, DE1SoCFpgaState),
         VMSTATE_UINT32(key_edge, DE1SoCFpgaState),
         VMSTATE_BOOL(irq_level, DE1SoCFpgaState),
+        VMSTATE_TIMER_PTR(tmr, DE1SoCFpgaState),
+        VMSTATE_UINT32(tmr_period, DE1SoCFpgaState),
+        VMSTATE_UINT32(tmr_counter, DE1SoCFpgaState),
+        VMSTATE_UINT32(tmr_control, DE1SoCFpgaState),
+        VMSTATE_UINT32(tmr_snap, DE1SoCFpgaState),
+        VMSTATE_INT64(tmr_start_ns, DE1SoCFpgaState),
+        VMSTATE_BOOL(tmr_running, DE1SoCFpgaState),
+        VMSTATE_BOOL(tmr_to, DE1SoCFpgaState),
+        VMSTATE_BOOL(tmr_irq_level, DE1SoCFpgaState),
         VMSTATE_END_OF_LIST()
     }
 };

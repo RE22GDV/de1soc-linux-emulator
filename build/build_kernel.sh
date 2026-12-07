@@ -23,6 +23,26 @@ cat >> include/linux/io.h <<'EOF'
 #define ioremap_nocache(addr, size) ioremap(addr, size)
 #endif
 EOF
+# Приклад символьного пристрою з методички ЛР8 (ядро 4.x) викликає
+# class_create(THIS_MODULE, ім'я); з Linux 6.4 параметр owner вилучено.
+# Повертаємо й стару форму: обидві викликають ту саму функцію class_create(ім'я)
+python3 - <<'EOF'
+p = 'include/linux/device/class.h'
+s = open(p).read()
+decl = 'struct class * __must_check class_create(const char *name);\n'
+assert s.count(decl) == 1, 'оголошення class_create не знайдено'
+s = s.replace(decl, decl + '''
+/* Емулятор DE1-SoC: форма class_create(THIS_MODULE, name) з ядер до 6.4,
+ * нею користується приклад символьного пристрою з методички ЛР8 */
+#define __de1soc_class_create_1(name)        class_create(name)
+#define __de1soc_class_create_2(owner, name) class_create(name)
+#define __de1soc_class_create_pick(_1, _2, f, ...) f
+#define class_create(...) \\
+	__de1soc_class_create_pick(__VA_ARGS__, __de1soc_class_create_2, \\
+				   __de1soc_class_create_1)(__VA_ARGS__)
+''')
+open(p, 'w').write(s)
+EOF
 
 make vexpress_defconfig >/dev/null
 scripts/kconfig/merge_config.sh -m .config /src/kernel/de1soc_emu.config >/dev/null
@@ -59,3 +79,4 @@ ls -la "$OUT"; cat "$OUT/KERNEL_RELEASE"
 mkdir -p /tmp/hdr && dpkg-deb -x "$DEB" /tmp/hdr
 file /tmp/hdr/usr/src/linux-headers-*/scripts/basic/fixdep /tmp/hdr/usr/src/linux-headers-*/scripts/mod/modpost | sed 's/, BuildID.*//'
 grep -n "ioremap_nocache" /tmp/hdr/usr/src/linux-headers-*/include/linux/io.h
+grep -n "define class_create" /tmp/hdr/usr/src/linux-headers-*/include/linux/device/class.h

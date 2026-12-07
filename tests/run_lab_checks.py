@@ -41,7 +41,7 @@ def check_boot(con, fpga):
     _, out = con.run('uname -srm')
     numbers['uname'] = out.strip()
     res('armv7l' in out, 'uname: %s' % out.strip())
-    _, out = con.run('dmesg | grep -m1 "de1soc-emu: переривання"')
+    _, out = con.run('dmesg | grep -m1 "de1soc-emu: переривання 73"')
     res('73' in out, 'ядро закріпило переривання 73 за кнопками KEY')
     _, out = con.run('ifconfig eth0 | grep "inet "')
     res('192.168.0.123' in out, 'ifconfig eth0: %s' % ' '.join(out.split()[:4]))

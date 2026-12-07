@@ -2,6 +2,7 @@
 # Запуск емулятора DE1-SoC у WSL. Порти на комп'ютері (localhost):
 #   5555  консоль UART (PuTTY: Telnet, 127.0.0.1, порт 5555) — замість COM-порту
 #   5556  панель плати (LEDR, HEX, SW, KEY)
+#   5557  монітор VGA (зображення відеовиходу DE1-SoC)
 #   2222  SSH/SFTP (FileZilla: sftp://127.0.0.1, порт 2222, root / password)
 #   5901  VNC (VNC Viewer: 127.0.0.1:5901, пароль password)
 # Мережа емулятора: 192.168.0.0/24, «плата» — 192.168.0.123, комп'ютер — 192.168.0.1.
@@ -19,4 +20,5 @@ exec "$D/qemu/bin/qemu-system-arm" \
     -chardev socket,id=uart,host=0.0.0.0,port=5555,server=on,wait=off,telnet=on,logfile="$LOG" \
     -serial chardev:uart \
     -chardev socket,id=fpga,host=0.0.0.0,port=5556,server=on,wait=off \
+    -chardev socket,id=vga,host=0.0.0.0,port=5557,server=on,wait=off \
     -display none -monitor none "$@"
