@@ -24,16 +24,28 @@ Linux у ньому справжній (ядро 6.6 LTS, Debian 12 armhf), а �
 Boards» працюють без жодної зміни коду: `mmap` через `/dev/mem`, `ioremap`,
 `request_irq(72, …)`, `request_irq(73, …)`, `class_create(THIS_MODULE, …)`.
 
-![Панель плати](docs/panel.png)
+| Панель плати (LEDR, HEX, SW, KEY) | Монітор VGA: «Змійка» з ЛР8 |
+|---|---|
+| ![Панель плати](docs/panel.png) | ![Монітор VGA](docs/vga_monitor.png) |
 
 ## Як це влаштовано
 
+Програми Windows під'єднуються до QEMU у WSL портами TCP: PuTTY — до UART,
+FileZilla — до SSH, панель — до портів ПЛІС, монітор — до відеовиходу VGA:
+
 ![Будова емулятора](docs/architecture.png)
 
-Програма користувача доходить до портів через `/dev/mem` і `mmap`, модуль ядра —
-через `ioremap`, кнопки дають переривання 73, таймер — 72:
+**ЛР7.** Програма користувача доходить до портів через `/dev/mem` і `mmap`,
+модуль ядра — через `ioremap`, кнопки дають переривання 73:
 
 ![Доступ до портів ПЛІС](docs/access.png)
+
+**ЛР8.** Драйвери символьних пристроїв (`/dev/chardev`, `/dev/clock`, `/dev/hex`)
+працюють з портами через `ioremap`, таймер дає переривання 72, а `scroll_message`
+і `snake` відображають через `/dev/mem` міст LW і відеопам'ять за мостом
+HPS-to-FPGA:
+
+![Програми й драйвери ЛР8](docs/lab8_drivers.png)
 
 - **`qemu/de1soc_fpga.c`** — пристрій QEMU з портами за мостом LW: регістри,
   логіка Edgecapture/Interruptmask, як у DE1-SoC Computer, лінія переривання на
