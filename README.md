@@ -1,4 +1,4 @@
-# DE1-SoC Linux emulator — ЛР7 без плати
+# DE1-SoC Linux emulator
 
 Емулятор плати **DE1-SoC** для лабораторної роботи №7 «Завантаження Linux та
 розробка першого модуля» (Проектування систем на кристалі, КПІ, РС-61мн).
@@ -88,7 +88,7 @@ run.bat
 | `helloworld` | приклад методички |
 | `increment_leds` | приклад: LEDR + 1 через `/dev/mem` |
 | `pushbutton_irq_handler` | приклад: модуль ядра, KEY → LEDR + 1 |
-| `running_leds` | **самостійне завдання 1**: біжучий вогник LEDR0 → LEDR9 → LEDR0, `nanosleep` |
+| `running_leds` | **самостійне завдання 1**: біжучий вогник LEDR0 → LEDR9 → LEDR0, `clock_nanosleep` з `TIMER_ABSTIME` |
 | `key_counter` | **самостійне завдання 2**: модуль ядра рахує натискання KEY і виводить число на HEX5–HEX0 |
 
 ## Перевірка
