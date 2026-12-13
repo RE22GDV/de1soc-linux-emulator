@@ -91,6 +91,7 @@ struct game {
     struct pos food;
     int score, best, steps, games;
     int step_ms;
+    int fixed_ms;               /* ключ -t: сталий крок, без прискорення (0 — звичайна гра) */
     int dead;
 };
 
@@ -206,6 +207,27 @@ static void timer_set_step(struct hw *h, int step_ms)
     h->timer[TMR_CONTROL] = TMR_CONT | TMR_START;   /* без ITO: біт TO опитується */
 }
 
+/* Смужка швидкості на LEDR: 1 світлодіод при 220 мс, усі 10 при 60 мс і коротшому кроці */
+static uint32_t speed_bar(int step_ms)
+{
+    int level = 1 + (START_MS - step_ms) / ((START_MS - MIN_STEP_MS) / 9);
+
+    if (level < 1)
+        level = 1;                              /* крок -t довший за 220 мс */
+    if (level > 10)
+        level = 10;
+    return (1u << level) - 1;
+}
+
+/* Новий крок гри: таймер, смужка на LEDR і заголовок змінюються разом */
+static void set_step(struct hw *h, struct game *g, int step_ms)
+{
+    g->step_ms = step_ms;
+    timer_set_step(h, step_ms);
+    *h->ledr = speed_bar(step_ms);
+    draw_header(h, g);
+}
+
 /* Чи настав кінець лічби; якщо так — скинути TO */
 static int timer_expired(struct hw *h)
 {
@@ -260,15 +282,13 @@ static void new_game(struct hw *h, struct game *g)
     g->queued = 0;
     g->score = 0;
     g->dead = 0;
-    g->step_ms = START_MS;
     g->games++;
     draw_field(h);
     for (int i = 0; i < g->len; i++)
         draw_cell(h, body_at(g, i), i == 0 ? C_HEAD : C_BODY);
     place_food(h, g);
-    draw_header(h, g);
     show_number(h, 0);
-    *h->ledr = 1;
+    set_step(h, g, g->fixed_ms ? g->fixed_ms : START_MS);  /* таймер, LEDR, заголовок */
 }
 
 static void turn(struct game *g, enum dir d)
@@ -348,12 +368,10 @@ static void step(struct hw *h, struct game *g, int autoplay)
         g->len++;
         g->score++;
         show_number(h, g->score);
-        if (g->step_ms - SPEEDUP_MS >= MIN_STEP_MS) {
-            g->step_ms -= SPEEDUP_MS;
-            timer_set_step(h, g->step_ms);
-        }
-        *h->ledr = (1u << (1 + (START_MS - g->step_ms) / ((START_MS - MIN_STEP_MS) / 9))) - 1;
-        draw_header(h, g);
+        if (!g->fixed_ms && g->step_ms - SPEEDUP_MS >= MIN_STEP_MS)
+            set_step(h, g, g->step_ms - SPEEDUP_MS);
+        else
+            draw_header(h, g);                  /* новий рахунок і довжина */
         if (g->len < MAX_LEN)
             place_food(h, g);
     }
@@ -577,12 +595,8 @@ int main(int argc, char *argv[])
     fflush(stdout);
 
     h.key[KEY_EDGE] = 0xF;                      /* старі натискання не рахуються */
+    g.fixed_ms = fixed_ms;
     new_game(&h, &g);
-    if (fixed_ms) {
-        g.step_ms = fixed_ms;
-        draw_header(&h, &g);
-    }
-    timer_set_step(&h, g.step_ms);
 
     while (!stop_requested && !(max_steps && g.steps >= max_steps)) {
         int in = read_terminal();
@@ -596,25 +610,14 @@ int main(int argc, char *argv[])
         }
         if (g.dead && (key >= 0 || in == 'n' || autoplay)) {
             new_game(&h, &g);
-            if (fixed_ms)
-                g.step_ms = fixed_ms;
-            timer_set_step(&h, g.step_ms);
             continue;
         }
         if (in >= 0 && in < 4)
             turn(&g, (enum dir)in);
         if (key >= 0)
             turn(&g, (enum dir)key);
-        if (timer_expired(&h) && !paused && !g.dead) {
-            int before = g.step_ms;
-
+        if (timer_expired(&h) && !paused && !g.dead)
             step(&h, &g, autoplay);
-            if (fixed_ms && g.step_ms != before) {
-                g.step_ms = fixed_ms;           /* фіксований крок для перевірки */
-                timer_set_step(&h, g.step_ms);
-                draw_header(&h, &g);
-            }
-        }
         nanosleep(&ms, NULL);
     }
 
