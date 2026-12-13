@@ -6,12 +6,14 @@
  * Таймер працює безперервно (CONT) з періодом 10 мс і дає переривання (ITO).
  * Період — 1 000 000 тактів, тому в регістри початкового значення записано
  * 999 999: лічба від N до 0 займає N + 1 тактів. Обробник переривання
- * INTERVAL_TIMER_IRQ (72) спершу скидає TO, як вимагає методичка, далі додає
- * одну соту секунди й показує час MM:SS:DD на HEX5..HEX0: HEX5-4 — хвилини,
- * HEX3-2 — секунди, HEX1-0 — соті частки. Після 59:59:99 іде 00:00:00.
+ * INTERVAL_TIMER_IRQ (72) читає Status: лінія спільна, тож якщо TO = 0,
+ * переривання не від таймера. Інакше першою дією обробки він скидає TO, як
+ * вимагає методичка, далі додає одну соту секунди й показує час MM:SS:DD на
+ * HEX5..HEX0: HEX5-4 — хвилини, HEX3-2 — секунди, HEX1-0 — соті частки.
+ * Після 59:59:99 іде 00:00:00.
  *
  * Символьний пристрій /dev/clock:
- *   cat /dev/clock               час рядком «MM:SS:DD»
+ *   cat /dev/clock               час рядком «MM:SS:DD» (фіксується на початку читання)
  *   echo 12:34:56 > /dev/clock   встановити час (MM:SS:DD або MM:SS)
  * Кількість оброблених переривань від завантаження:
  *   cat /sys/module/timer_clock/parameters/ticks
@@ -28,6 +30,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include "../address_map_arm.h"
@@ -49,6 +52,7 @@
 #define TICK_HZ         100u                    /* соті частки секунди */
 #define TIMER_LOAD      (TIMER_HZ / TICK_HZ - 1) /* 999 999 */
 #define CENTIS_WRAP     (60u * 60u * 100u)       /* 60 хв */
+#define TEXT_LEN        10                      /* "MM:SS:DD\n" і нуль */
 
 static const u8 seg7[10] = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F };
 
@@ -63,6 +67,10 @@ static unsigned int centis;             /* час у сотих частках �
 static unsigned long ticks;
 module_param(ticks, ulong, 0444);
 MODULE_PARM_DESC(ticks, "кількість переривань таймера від завантаження модуля");
+
+static unsigned long misses;
+module_param(misses, ulong, 0444);
+MODULE_PARM_DESC(misses, "виклики обробника, коли TO = 0 (переривання не від таймера)");
 
 static dev_t dev_no;
 static struct cdev clock_cdev;
@@ -80,9 +88,11 @@ static void show_time(unsigned int t)
 
 static irqreturn_t timer_irq_handler(int irq, void *dev_id)
 {
-	if (!(ioread32(timer + TMR_STATUS) & TMR_TO))
+	if (!(ioread32(timer + TMR_STATUS) & TMR_TO)) {
+		misses++;
 		return IRQ_NONE;                /* лінія спільна: переривання не від таймера */
-	iowrite32(0, timer + TMR_STATUS);       /* спершу скинути TO */
+	}
+	iowrite32(0, timer + TMR_STATUS);       /* перша дія обробки — скинути TO */
 
 	spin_lock(&clock_lock);
 	centis = (centis + 1) % CENTIS_WRAP;
@@ -92,34 +102,83 @@ static irqreturn_t timer_irq_handler(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
+/* Кожен відкритий файл має свій рядок часу: його заповнює читання з початку
+ * файлу, тож частини одного читання (dd bs=3) належать тому самому моменту */
+static int clock_open(struct inode *inode, struct file *filp)
+{
+	filp->private_data = kzalloc(TEXT_LEN, GFP_KERNEL);
+	return filp->private_data ? 0 : -ENOMEM;
+}
+
+static int clock_release(struct inode *inode, struct file *filp)
+{
+	kfree(filp->private_data);
+	return 0;
+}
+
 static ssize_t clock_read(struct file *filp, char __user *buf, size_t len, loff_t *ppos)
 {
-	char text[16];
-	unsigned int t = READ_ONCE(centis);
-	int n = scnprintf(text, sizeof(text), "%02u:%02u:%02u\n", t / 6000, t / 100 % 60, t % 100);
+	char *text = filp->private_data;
 
+	if (*ppos == 0) {
+		unsigned int t = READ_ONCE(centis);
+
+		scnprintf(text, TEXT_LEN, "%02u:%02u:%02u\n", t / 6000, t / 100 % 60, t % 100);
+	}
 	/* на відміну від прикладу chardev, зміщення росте: cat отримує рядок, потім кінець файлу */
-	return simple_read_from_buffer(buf, len, ppos, text, n);
+	return simple_read_from_buffer(buf, len, ppos, text, strlen(text));
+}
+
+/*
+ * Рядок «MM:SS» або «MM:SS:DD»: поля по одній-дві цифри, після останнього поля
+ * допускається лише один '\n' (його додає echo). Будь-які інші символи, зайві
+ * поля чи значення поза 59:59:99 — помилка. Повертає час у сотих або -EINVAL.
+ */
+static int parse_time(const char *s)
+{
+	unsigned int f[3] = { 0, 0, 0 };
+	int n = 0;
+
+	for (;;) {
+		int digits = 0;
+
+		while (*s >= '0' && *s <= '9' && digits < 2) {
+			f[n] = f[n] * 10 + (*s++ - '0');
+			digits++;
+		}
+		if (digits == 0)
+			return -EINVAL;
+		n++;
+		if (*s != ':' || n == 3)
+			break;
+		s++;
+	}
+	if (*s == '\n')
+		s++;
+	if (*s != '\0' || n < 2 || f[0] > 59 || f[1] > 59 || f[2] > 99)
+		return -EINVAL;
+	return f[0] * 6000 + f[1] * 100 + f[2];
 }
 
 static ssize_t clock_write(struct file *filp, const char __user *buf, size_t len, loff_t *ppos)
 {
 	char text[16];
-	unsigned int mm, ss, dd = 0;
 	unsigned long flags;
-	int fields;
+	int t;
 
 	if (len == 0 || len >= sizeof(text))
 		return -EINVAL;
 	if (copy_from_user(text, buf, len))
 		return -EFAULT;
+	if (memchr(text, '\0', len))
+		return -EINVAL;                 /* нуль усередині рядка */
 	text[len] = '\0';
-	fields = sscanf(text, "%u:%u:%u", &mm, &ss, &dd);
-	if (fields < 2 || mm > 59 || ss > 59 || dd > 99)
-		return -EINVAL;
+	t = parse_time(text);
+	if (t < 0)
+		return t;
 
 	spin_lock_irqsave(&clock_lock, flags);
-	centis = mm * 6000 + ss * 100 + dd;
+	centis = t;
 	show_time(centis);
 	spin_unlock_irqrestore(&clock_lock, flags);
 	return len;
@@ -127,6 +186,8 @@ static ssize_t clock_write(struct file *filp, const char __user *buf, size_t len
 
 static const struct file_operations clock_fops = {
 	.owner = THIS_MODULE,
+	.open = clock_open,
+	.release = clock_release,
 	.read = clock_read,
 	.write = clock_write,
 };

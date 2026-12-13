@@ -26,7 +26,11 @@ REMOTE = '/root/lab8_files'
 
 SCROLL_MS = 120             # крок рухомого напису в перевірці
 SCROLL_RUN_S = 3.4          # 28 кроків — більше за повний оберт (20)
-RATE_S = 10                 # скільки секунд «плати» рахуємо переривання таймера
+LONG_MS, LONG_RUN_S = 3000, 7.5     # крок понад 2147 мс: 3 кадри (0, 3, 6 с)
+RATE_S = 20                 # скільки секунд рахуємо переривання таймера
+P = '/sys/module/timer_clock/parameters/'
+SNAP = ('echo "proc=$(awk \'/timer irq handler/ {print $2 + $3}\' /proc/interrupts) '
+        'ticks=$(cat %sticks) misses=$(cat %smisses) t=$(date +%%s.%%N)"' % (P, P))
 SNAKE_STEPS, SNAKE_MS, SNAKE_SEED = 300, 60, 7
 
 C_BODY, C_HEAD, C_FOOD, C_DEAD = 0x07E0, 0xFFE0, 0xF800, 0xF81F
@@ -203,6 +207,25 @@ def check_scroll():
             SCROLL_MS, statistics.median(steps), min(steps), max(steps)))
     res(frames[-1][1] == [0] * 6, 'Ctrl+C: індикатори погашено')
 
+    # Крок понад 2147 мс: ms * 10^6 не вміщається в 32-розрядний long, тож момент
+    # наступного кроку має рахуватися секундами й мілісекундами окремо
+    seg = Segment('scroll_long')
+    mark = fpga.mark()
+    con.send('./scroll_message %d' % LONG_MS)
+    con.wait('крок %d мс' % LONG_MS, 10)
+    time.sleep(LONG_RUN_S)
+    con.sock.sendall(b'\x03')
+    con.wait('індикатори погашено', 10)
+    con.wait(emu.PROMPT, 10)
+    seg.save()
+    frames = frames_from_events(fpga.events_since(mark, 'HEX'))[:-1]
+    steps = [1000 * (b[0] - a[0]) for a, b in zip(frames, frames[1:])]
+    numbers['scroll_long'] = {'step_ms': LONG_MS, 'frames': len(frames), 'steps_ms': [round(s) for s in steps]}
+    res(len(frames) == 3 and all(abs(s - LONG_MS) < 0.05 * LONG_MS for s in steps)
+        and all(codes == expected_frame(i) for i, (_, codes) in enumerate(frames)),
+        'крок %d мс (понад 2^31 нс): за %.1f с %d кадри, проміжки %s мс' % (
+            LONG_MS, LONG_RUN_S, len(frames), ', '.join('%.0f' % s for s in steps)))
+
 
 # ---------------------------------------------------------------- завдання 2
 
@@ -214,32 +237,56 @@ def check_clock():
     _, irq = con.run('grep "timer irq handler" /proc/interrupts')
     numbers['clock_irq_line'] = ' '.join(irq.split())
     res(code == 0 and irq.strip().startswith('72:'), '/proc/interrupts: %s' % ' '.join(irq.split()))
-    _, out = con.run('cat /dev/clock; sleep 1; cat /dev/clock')
+    _, out = con.run('cat /dev/clock')
     seg.save()
 
+    # Знімки лічильників на початку й наприкінці інтервалу: рядок /proc/interrupts (сума
+    # стовпців CPU0 і CPU1), параметри ticks і misses модуля, годинник «плати»; для довідки —
+    # момент за годинником комп'ютера (середина обміну з консоллю)
+    time.sleep(3)                                   # після make і insmod «плата» заспокоюється
     seg = Segment('clock_rate')
-    _, out = con.run('a=$(cat /sys/module/timer_clock/parameters/ticks); t0=$(date +%%s%%N); sleep %d; '
-                     'b=$(cat /sys/module/timer_clock/parameters/ticks); t1=$(date +%%s%%N); '
-                     'echo "переривань: $((b - a)) за $(( (t1 - t0) / 1000 )) мкс"' % RATE_S, timeout=60)
+    snaps = []
+    for k in range(2):
+        if k:
+            time.sleep(RATE_S)
+        t_send = time.time()
+        _, out = con.run(SNAP)
+        t_recv = time.time()
+        m = re.search(r'proc=(\d+) ticks=(\d+) misses=(\d+) t=([\d.]+)', out)
+        snaps.append([int(m.group(1)), int(m.group(2)), int(m.group(3)), float(m.group(4)),
+                      (t_send + t_recv) / 2, t_recv - t_send])
     seg.save()
-    m = re.search(r'переривань: (\d+) за (\d+) мкс', out)
-    n, secs = int(m.group(1)), int(m.group(2)) / 1e6
+    (p0, k0, m0, g0, h0, r0), (p1, k1, m1, g1, h1, r1) = snaps
+    n, proc, miss, secs, host = k1 - k0, p1 - p0, m1 - m0, g1 - g0, h1 - h0
     rate = n / secs
-    numbers['clock_rate'] = {'irqs': n, 'guest_s': round(secs, 3), 'rate_hz': round(rate, 2)}
-    res(abs(rate - 100) < 1.0, 'частота переривань: %d за %.3f с «плати» = %.2f Гц (задано 100 Гц)' % (n, secs, rate))
+    numbers['clock_rate'] = {'irqs': n, 'proc_irqs': proc, 'misses': miss, 'guest_s': round(secs, 3),
+                             'rate_hz': round(rate, 2), 'host_s': round(host, 3),
+                             'host_err_s': round((r0 + r1) / 2, 3), 'rate_host_hz': round(n / host, 2)}
+    res(abs(rate - 100) < 1.0 and abs(proc - n - miss) <= 1,
+        'частота переривань: %d за %.3f с «плати» = %.2f Гц (задано 100 Гц), /proc/interrupts +%d, '
+        'викликів без TO %d; за годинником комп’ютера %.3f с, %.2f Гц'
+        % (n, secs, rate, proc, miss, host, n / host))
 
     seg = Segment('clock_set')
     con.run('echo 12:34:56 > /dev/clock')
     fpga.wait_for(lambda: hex_digits_text().startswith('1234'), 2)
-    _, out = con.run('cat /dev/clock')
     shown = hex_digits_text()
-    save_hex('clock_set')
+    save_hex('clock_set')                                   # одразу після запису, до cat
+    _, out = con.run('cat /dev/clock')
+    numbers['clock_set'] = {'hex': shown, 'cat': out}
     res(out.startswith('12:34:') and shown.startswith('1234'),
-        'echo 12:34:56 > /dev/clock: cat -> %s, HEX «%s»' % (out, shown))
-    code, err = con.run('echo 61:00 > /dev/clock')
-    res(code != 0 and 'Invalid argument' in err, 'echo 61:00 відхилено: %s' % err.split(':')[-1].strip())
+        'echo 12:34:56 > /dev/clock: HEX «%s», потім cat -> %s' % (shown, out))
+    rejected = []
+    for bad in ('61:00', '12:34:56abc', '12:34hello', '12:34:xyz'):
+        code, err = con.run('echo %s > /dev/clock' % bad)
+        rejected.append(code != 0 and 'Invalid argument' in err)
+    after = hex_digits_text()
+    res(all(rejected) and after.startswith('1234'),
+        'echo 61:00, 12:34:56abc, 12:34hello, 12:34:xyz відхилено (Invalid argument), годинник іде далі: HEX «%s»'
+        % after)
     con.run('echo 59:59:90 > /dev/clock; sleep 0.5')
     _, out = con.run('cat /dev/clock')
+    numbers['clock_wrap'] = out
     res(out.startswith('00:00:'), 'після 59:59:99 — 00:00:00 (через 0,5 с: %s)' % out)
     _, out = con.run('dd if=/dev/clock bs=3 2>/dev/null')
     res(re.fullmatch(r'\d\d:\d\d:\d\d', out.strip()) is not None,
@@ -292,8 +339,12 @@ def check_hex():
     con.run('echo > /dev/hex')
     res(fpga.wait_for(lambda: hex_codes() == [0] * 6, 2), 'echo > /dev/hex: індикатори погасли')
     con.run('echo 42 > /dev/hex')
+    fpga.wait_for(lambda: hex_digits_text() == '    42', 2)
+    shown42 = hex_digits_text()
     code, _ = con.run('rmmod hex_digits')
-    res(code == 0 and fpga.wait_for(lambda: hex_codes() == [0] * 6, 2), 'rmmod hex_digits: індикатори погасли')
+    code2, _ = con.run('test -e /dev/hex')
+    res(code == 0 and shown42 == '    42' and code2 != 0 and fpga.wait_for(lambda: hex_codes() == [0] * 6, 2),
+        'echo 42 -> HEX «%s»; rmmod hex_digits: /dev/hex зник, індикатори погасли' % shown42)
     seg.save()
 
 

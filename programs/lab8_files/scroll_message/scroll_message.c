@@ -93,10 +93,17 @@ static void show_frame(volatile uint32_t *hex3_0, volatile uint32_t *hex5_4, int
     *hex5_4 = high;
 }
 
-static void add_ns(struct timespec *t, long ns)
+/*
+ * Момент наступного кроку: + ms мілісекунд. На 32-розрядному ARM тип long має
+ * 32 розряди, і ms * 1 000 000 при кроці понад 2147 мс переповнився б, тож
+ * цілі секунди додаються окремо, а в наносекунди переводиться лише залишок
+ * (до 999 мс, тобто менше за 10^9).
+ */
+static void advance_ms(struct timespec *t, long ms)
 {
-    t->tv_nsec += ns;
-    while (t->tv_nsec >= NSEC_PER_SEC) {
+    t->tv_sec += ms / 1000;
+    t->tv_nsec += (ms % 1000) * 1000000L;
+    if (t->tv_nsec >= NSEC_PER_SEC) {
         t->tv_nsec -= NSEC_PER_SEC;
         t->tv_sec++;
     }
@@ -149,7 +156,7 @@ int main(int argc, char *argv[])
     clock_gettime(CLOCK_MONOTONIC, &deadline);
     for (step = 0; !stop_requested; step = (step + 1) % TAPE_LEN) {
         show_frame(hex3_0, hex5_4, step);
-        add_ns(&deadline, step_ms * 1000000L);
+        advance_ms(&deadline, step_ms);
         while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL) == EINTR
                && !stop_requested)
             ;

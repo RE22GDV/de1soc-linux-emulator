@@ -54,7 +54,6 @@ static int __init start_chardev(void)
 
     return 0;
 }
-
 static void __exit stop_chardev(void)
 {
     device_destroy (chardev_class, dev_no);
@@ -77,8 +76,7 @@ static int device_release(struct inode *inode, struct file *file)
 
 /* Called when a process reads from chardev. Provides character data from
  * chardev_msg. Returns, and sets *offset to, the number of bytes read. */
-static ssize_t device_read(struct file *filp, char *buffer, size_t length,
-    loff_t *offset)
+static ssize_t device_read(struct file *filp, char *buffer, size_t length, loff_t *offset)
 {
     size_t bytes;
     bytes = strlen (chardev_msg) - (*offset);   // how many bytes not yet sent?
@@ -92,8 +90,7 @@ static ssize_t device_read(struct file *filp, char *buffer, size_t length,
 
 /* Called when a process writes to chardev. Stores the data received into
  * chardev_msg, and returns the number of bytes stored. */
-static ssize_t device_write(struct file *filp, const char *buffer, size_t
-    length, loff_t *offset)
+static ssize_t device_write(struct file *filp, const char *buffer, size_t length, loff_t *offset)
 {
     size_t bytes;
     bytes = length;

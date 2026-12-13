@@ -6,7 +6,7 @@
  * DE1-SoC Computer. Змійка ходить клітинками 8 x 8 пікселів по полю 38 x 26
  * у рамці. Темп задає апаратний таймер FPGA Timer0: програма записує період
  * у його регістри й робить крок щоразу, коли таймер виставляє біт TO
- * (переривання не потрібне — біт опитується раз на мілісекунду).
+ * (переривання не потрібне — біт опитується приблизно раз на мілісекунду).
  * Рахунок — на HEX5..HEX0, рівень швидкості — смужкою на LEDR.
  *
  * Керування: KEY3 — ліворуч, KEY2 — угору, KEY1 — униз, KEY0 — праворуч
@@ -16,7 +16,7 @@
  *   gcc -Wall -O2 snake.c -o snake
  *   ./snake                 гра
  *   ./snake -a              автопілот: змійка грає сама
- *   ./snake -a -n 500 -t 40 -s 7   500 кроків по 40 мс, зерно 7 (для перевірки)
+ *   ./snake -a -n 500 -t 60 -s 7   500 кроків по 60 мс, зерно 7 (для перевірки)
  *
  * Таймер не можна ділити з модулем timer_clock: якщо в таймері дозволено
  * переривання (ITO = 1), програма повідомляє про це й не запускається.
@@ -59,7 +59,7 @@
 
 /* ---- поле ---- */
 #define CELL            8
-#define HEADER_PX       16      /* чотири рядки символів зверху */
+#define HEADER_PX       16      /* 16 пікселів буфера = 32 точки екрана = 4 рядки символів по 8 точок */
 #define GRID_W          (SCREEN_W / CELL)                     /* 40 разом із рамкою */
 #define GRID_H          ((SCREEN_H - HEADER_PX) / CELL)       /* 28 разом із рамкою */
 #define MAX_LEN         ((GRID_W - 2) * (GRID_H - 2))
@@ -419,7 +419,8 @@ static int read_terminal(void)
     return -1;
 }
 
-/* Кнопки: KEY3 ліворуч, KEY2 угору, KEY1 униз, KEY0 праворуч */
+/* Кнопки: KEY3 ліворуч, KEY2 угору, KEY1 униз, KEY0 праворуч.
+ * Якщо між перевірками натиснуто кілька кнопок, береться кнопка з найбільшим номером. */
 static int read_keys(struct hw *h)
 {
     static const int key_dir[4] = { RIGHT, DOWN, UP, LEFT };
@@ -427,7 +428,7 @@ static int read_keys(struct hw *h)
 
     if (!edge)
         return -1;
-    h->key[KEY_EDGE] = edge;                    /* скинути Edgecapture */
+    h->key[KEY_EDGE] = edge;                    /* запис скидає Edgecapture */
     for (int k = 3; k >= 0; k--)
         if (edge & (1u << k))
             return key_dir[k];
@@ -466,6 +467,19 @@ static int vga_check(volatile uint32_t *lw)
     return 0;
 }
 
+/* Звільнити відображення й /dev/mem, не змінюючи стану портів */
+static void hw_unmap(void *lw, void *pix, void *chr, int fd)
+{
+    if (chr && chr != MAP_FAILED)
+        munmap(chr, CHAR_SPAN);
+    if (pix && pix != MAP_FAILED)
+        munmap(pix, PIXEL_SPAN);
+    if (lw && lw != MAP_FAILED)
+        munmap(lw, LW_BRIDGE_SPAN);
+    if (fd != -1)
+        close(fd);
+}
+
 static int hw_open(struct hw *h)
 {
     void *lw, *pix, *chr;
@@ -476,14 +490,20 @@ static int hw_open(struct hw *h)
         return -1;
     }
     lw = mmap(NULL, LW_BRIDGE_SPAN, PROT_READ | PROT_WRITE, MAP_SHARED, h->fd, LW_BRIDGE_BASE);
-    if (lw == MAP_FAILED || vga_check(lw) != 0) {
-        fprintf(stderr, "Міст ПЛІС або контролер VGA недоступні: %s\n", strerror(errno));
+    if (lw == MAP_FAILED) {
+        fprintf(stderr, "Не вдалося відобразити міст ПЛІС: %s\n", strerror(errno));
+        hw_unmap(NULL, NULL, NULL, h->fd);
+        return -1;
+    }
+    if (vga_check(lw) != 0) {                   /* повідомлення друкує vga_check */
+        hw_unmap(lw, NULL, NULL, h->fd);
         return -1;
     }
     pix = mmap(NULL, PIXEL_SPAN, PROT_READ | PROT_WRITE, MAP_SHARED, h->fd, PIXEL_BASE);
     chr = mmap(NULL, CHAR_SPAN, PROT_READ | PROT_WRITE, MAP_SHARED, h->fd, CHAR_BASE);
     if (pix == MAP_FAILED || chr == MAP_FAILED) {
         fprintf(stderr, "Не вдалося відобразити пам'ять VGA: %s\n", strerror(errno));
+        hw_unmap(lw, pix, chr, h->fd);
         return -1;
     }
     h->lw = lw;
@@ -505,10 +525,7 @@ static void hw_close(struct hw *h)
     *h->ledr = 0;
     *h->hex3_0 = 0;
     *h->hex5_4 = 0;
-    munmap((void *)h->lw, LW_BRIDGE_SPAN);
-    munmap((void *)h->pixels, PIXEL_SPAN);
-    munmap((void *)h->chars, CHAR_SPAN);
-    close(h->fd);
+    hw_unmap((void *)h->lw, (void *)h->pixels, (void *)h->chars, h->fd);
 }
 
 static void usage(const char *prog)
@@ -544,6 +561,7 @@ int main(int argc, char *argv[])
     if (h.timer[TMR_CONTROL] & TMR_ITO) {
         fprintf(stderr, "Таймер FPGA Timer0 уже використовує модуль ядра "
                 "(timer_clock?). Спершу: rmmod timer_clock\n");
+        hw_unmap((void *)h.lw, (void *)h.pixels, (void *)h.chars, h.fd);
         return 1;
     }
     srand(seed);
