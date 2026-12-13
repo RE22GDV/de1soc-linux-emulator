@@ -143,7 +143,9 @@ SFTP, збирає їх на «платі», натискає кнопки че�
 |---|---|
 | `tests/run_lab_checks.py` | усі кроки ЛР7 і обидва самостійні завдання — **27 перевірок з 27** |
 | `tests/run_lab8_checks.py` | приклад chardev, три завдання ЛР8 і «Змійка» — **37 перевірок з 37** |
-| `tests/verify_video_script.py` | сценарій відео ЛР7 в порядку запису |
+| `tests/verify_video_script.py` | сценарій відео ЛР7 в порядку запису — 22 кроки з 22 |
+| `tests/verify_lab8_video.py` | сценарій відео ЛР8 в порядку запису: консоль, панель і монітор VGA — 43 кроки з 43 |
+| `tests/check_real_clients.py` | емулятор справжніми клієнтами PuTTY: `plink` (Telnet) і `psftp` (SFTP) |
 | `tests/measure_clock.py` | крок біжучого вогника за годинником «плати» і хід годинника емулятора |
 | `tests/capture_session.py` | матеріали для рисунків звіту ЛР7 |
 | `tests/test_console_decode.py` | розбір потоку UART (UTF-8, telnet, керівні послідовності) |
